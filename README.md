@@ -37,10 +37,20 @@ Sherlocks come as password-protected zips full of Windows artifacts, and every o
 | `$MFT`, `$J`, `$LogFile` | [MFTECmd](https://github.com/EricZimmerman/MFTECmd) | CSV |
 | Prefetch (`.pf`) | [PECmd](https://github.com/EricZimmerman/PECmd) | CSV |
 | Registry hives | [RECmd](https://github.com/EricZimmerman/RECmd) + Kroll batch file | CSV |
-| Memory dumps (`.raw`, `.mem`, `.vmem`, `.dmp`, `.lime`) | [Volatility 3](https://github.com/volatilityfoundation/volatility3) | info, pstree, cmdline, netscan, malfind |
+| Windows memory dumps (`.raw`, `.mem`, `.vmem`, `.dmp`) | [Volatility 3](https://github.com/volatilityfoundation/volatility3) | info, pstree, cmdline, netscan, malfind |
 | pcaps, text logs | not processed | listed in the summary |
 
 Evidence is extracted read-only so it can't be changed by accident, and every run writes a `SUMMARY.txt` listing what was found and where the output went.
+
+Every step checks that its tool really wrote output before it prints a ✔. Anything that failed shows a `!`, is counted at the end, and makes the command exit non-zero.
+
+## Tested
+
+- **Real Sherlock:** event logs from a retired HTB Sherlock.
+- **Real Windows artifacts** from the tools' own test suites: `.evtx` attack samples, `$MFT`, a USN journal, Windows 10 prefetch, and SAM / SYSTEM / NTUSER.DAT hives.
+- **Clean install** on a fresh Ubuntu 24.04 container, run twice to check that re-running is safe.
+- **Edge cases:** wrong password, interrupted extraction, nested zips (including the `infected` password), files that only look like hives, filenames with spaces, relative paths.
+- **Not yet tested on real data:** memory dumps and E01/VHDX images. They're wired up and fail cleanly, but haven't been run against a real image.
 
 ## Requirements
 
