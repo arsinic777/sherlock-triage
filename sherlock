@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# sherlock-triage: drop in an HTB Sherlock zip, get a triaged case folder back.
+#
+#   sherlock <file.zip> [password]
+#
+# Unzips into $SHERLOCK_HOME/<name>/evidence (read-only), detects what kind of
+# evidence it holds, runs the matching tools into out/, and writes SUMMARY.txt.
+set -uo pipefail
+
+VERSION="1.0.0"
+TOOLS="${SHERLOCK_TOOLS:-$HOME/tools}"          # where install.sh put the tools
+CASES="${SHERLOCK_HOME:-$HOME/sherlocks}"       # where cases are created
+DOTNET="${DOTNET_ROOT:-$HOME/.dotnet}/dotnet"
+EZ="$TOOLS/ez"
+HB_DIR="$TOOLS/hayabusa"
+
+# ---------- look ----------
+if [[ -t 1 ]]; then
+  B=$'\e[1m'; D=$'\e[2m'; R=$'\e[0m'; RED=$'\e[31m'; GRN=$'\e[32m'; YEL=$'\e[33m'; CYN=$'\e[36m'
+else B=; D=; R=; RED=; GRN=; YEL=; CYN=; fi
+banner() {
+  printf '%s' "$CYN$B"
+  cat <<'EOF'
+   _____ __              __           __      ______     _
+  / ___// /_  ___  _____/ /___  _____/ /__   /_  __/____(_)___ _____ ____
+  \__ \/ __ \/ _ \/ ___/ / __ \/ ___/ //_/    / / / ___/ / __ `/ __ `/ _ \
+ ___/ / / / /  __/ /  / / /_/ / /__/ ,<      / / / /  / / /_/ / /_/ /  __/
+/____/_/ /_/\___/_/  /_/\____/\___/_/|_|    /_/ /_/  /_/\__,_/\__, /\___/
+                                                             /____/
+EOF
+  printf '%s' "$R"
+}
+step() { printf '\n%s==>%s %s%s%s\n' "$CYN" "$R" "$B" "$*" "$R"; }
+ok()   { printf '    %s✔%s %s\n' "$GRN" "$R" "$*"; }
+warn() { printf '    %s!%s %s\n' "$YEL" "$R" "$*"; }
+die()  { printf '%s✘ %s%s\n' "$RED" "$*" "$R" >&2; exit 1; }
+note() { printf '%s\n' "$*" >> "$SUM"; }
+strip_ansi() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g'; }
+
+usage() {
+  cat <<EOF
+sherlock-triage $VERSION
+
+Usage: sherlock <file.zip> [password]     (default password: hacktheblue)
+
+Creates   \$SHERLOCK_HOME/<name>/evidence   read-only copy of the evidence
+          \$SHERLOCK_HOME/<name>/out        tool output + SUMMARY.txt
+
+Handles   Windows event logs (.evtx)   Hayabusa + EvtxECmd
+          E01 / VHDX disk images       Hayabusa reads the logs inside
+          \$MFT, \$J, \$LogFile           MFTECmd
+          Prefetch (.pf)               PECmd
+          Registry hives               RECmd (Kroll batch)
+          Memory dumps                 Volatility 3
+          pcaps / text logs            listed, not processed
+
+Settings  SHERLOCK_HOME   (default ~/sherlocks)
+          SHERLOCK_TOOLS  (default ~/tools, where install.sh puts things)
+EOF
+}
+
+# ---------- tool runners ----------
+hayabusa() {  # Hayabusa expects to run from its own folder (rules/ and config/)
+  local bin; bin=$(ls "$HB_DIR"/hayabusa-*-lin-x64-* 2>/dev/null | sort -V | tail -n1)
+  [[ -x "$bin" ]] || { warn "Hayabusa not found in $HB_DIR"; return 1; }
+  (cd "$HB_DIR" && "$bin" "$@")
+}
+ez() {        # ez <Tool> args...  runs an Eric Zimmerman tool through .NET
+  local dll; dll=$(find "$EZ/$1" -name "$1.dll" 2>/dev/null | head -n1); shift
+  [[ -n "$dll" && -x "$DOTNET" ]] || { warn "tool or .NET runtime missing (run install.sh)"; return 1; }
+  DOTNET_ROOT="$(dirname "$DOTNET")" "$DOTNET" "$dll" "$@"
+}
+count() { find "$EV" -type f \( "$@" \) | wc -l; }
+
+# ---------- args ----------
+[[ "${1:-}" =~ ^(-h|--help)$ || -z "${1:-}" ]] && { usage; exit 0; }
+ZIP="$1"; PASS="${2:-hacktheblue}"
+[[ -f "$ZIP" ]] || die "no such file: $ZIP"
+command -v 7z >/dev/null || die "7z missing: sudo apt install p7zip-full"
+ZIP=$(realpath "$ZIP"); NAME=$(basename "$ZIP"); NAME="${NAME%.*}"
+CASE="$CASES/$NAME"; EV="$CASE/evidence"; OUT="$CASE/out"
+LOG="$OUT/logs/run.log"; SUM="$OUT/SUMMARY.txt"
+
+banner
+printf '%s  v%s  ·  case: %s%s%s\n' "$D" "$VERSION" "$R$B" "$NAME" "$R"
+
+# ---------- extract ----------
+step "Evidence"
+if [[ -d "$EV" ]]; then
+  ok "already extracted, reusing $EV"
+else
+  mkdir -p "$EV"
+  7z x -p"$PASS" "$ZIP" -o"$EV" -y >/dev/null 2>&1 || { rm -rf "$EV"; die "extract failed (wrong password?)"; }
+  while IFS= read -r -d '' z; do
+    7z x -p"$PASS" "$z" -o"${z%.*}" -y >/dev/null 2>&1 && ok "unpacked inner $(basename "$z")"
+  done < <(find "$EV" -iname '*.zip' -print0)
+  chmod -R a-w "$EV"
+  ok "extracted to $EV (read-only)"
+fi
+mkdir -p "$OUT/logs"; : > "$LOG"
+{ echo "Sherlock: $NAME"; echo "Evidence: $EV (read-only)"; echo "Triaged:  $(date -u '+%F %T') UTC"; echo; echo "What was found and what ran:"; } > "$SUM"
+found=0
+
+# ---------- Windows event logs ----------
+n=$(count -iname '*.evtx')
+if (( n > 0 )); then
+  found=1; step "Windows event logs ($n .evtx)"
+  hayabusa eid-metrics -q -d "$EV" 2>>"$LOG" | strip_ansi > "$OUT/1_eid_metrics.txt"   && ok "1_eid_metrics.txt      Event ID counts; rare IDs are leads"
+  hayabusa logon-summary -q -d "$EV" 2>>"$LOG" | strip_ansi > "$OUT/2_logon_summary.txt" && ok "2_logon_summary.txt    logons per user, success and failure"
+  hayabusa dfir-timeline -w -U -q -C -m high -d "$EV" -o "$OUT/3_hayabusa_HIGH.csv" >>"$LOG" 2>&1 && ok "3_hayabusa_HIGH.csv    high + critical Sigma hits; start here"
+  hayabusa dfir-timeline -w -U -q -C -d "$EV" -o "$OUT/4_hayabusa_all.csv" >>"$LOG" 2>&1          && ok "4_hayabusa_all.csv     every Sigma hit"
+  ez EvtxECmd -d "$EV" --csv "$OUT/logs" --csvf 5_all_events.csv >>"$LOG" 2>&1 \
+    && mv "$OUT/logs/5_all_events.csv" "$OUT/" && ok "5_all_events.csv       every event, parsed (EvtxECmd)"
+  note "- $n event logs -> 1_eid_metrics, 2_logon_summary, 3_hayabusa_HIGH, 4_hayabusa_all, 5_all_events"
+fi
+
+# ---------- disk images ----------
+for kind in e01 vhdx; do
+  n=$(count -iname "*.$kind")
+  if (( n > 0 )); then
+    found=1; step "Disk image ($kind)"
+    hayabusa dfir-timeline -w -U -q -C --"$kind" -d "$EV" -o "$OUT/image_${kind}_timeline.csv" >>"$LOG" 2>&1 \
+      && ok "image_${kind}_timeline.csv   event logs read straight from the image"
+    warn "other files inside the image need it mounted (ewfmount / guestmount)"
+    note "- $n $kind image(s) -> image_${kind}_timeline.csv"
+  fi
+done
+
+# ---------- NTFS ----------
+while IFS= read -r -d '' f; do
+  found=1; b=$(basename "$f"); c="${b//\$/}"
+  step "NTFS: $b"
+  ez MFTECmd -f "$f" --csv "$OUT/ntfs" --csvf "$c.csv" >>"$LOG" 2>&1 && ok "ntfs/$c.csv"
+  note "- $b -> ntfs/$c.csv"
+done < <(find "$EV" -type f \( -name '$MFT' -o -name '$J' -o -name '$LogFile' \) -print0)
+
+# ---------- prefetch ----------
+n=$(count -iname '*.pf')
+if (( n > 0 )); then
+  found=1; step "Prefetch ($n .pf)"
+  ez PECmd -d "$EV" --csv "$OUT/prefetch" -q >>"$LOG" 2>&1 && ok "prefetch/   what ran, when, how often"
+  note "- $n prefetch files -> prefetch/"
+fi
+
+# ---------- registry ----------
+n=$(count -iname SYSTEM -o -iname SOFTWARE -o -iname SAM -o -iname SECURITY -o -iname NTUSER.DAT -o -iname UsrClass.dat -o -iname Amcache.hve)
+if (( n > 0 )); then
+  found=1; step "Registry ($n hives)"
+  rb=$(find "$EZ/RECmd" -name Kroll_Batch.reb | head -n1)
+  ez RECmd -d "$EV" --bn "$rb" --nl --csv "$OUT/registry" >>"$LOG" 2>&1 && ok "registry/   run keys, services, UserAssist, shellbags..."
+  note "- $n registry hives -> registry/"
+fi
+
+# ---------- memory ----------
+while IFS= read -r -d '' f; do
+  found=1; b=$(basename "$f"); step "Memory dump: $b"
+  command -v vol >/dev/null || { warn "Volatility 3 missing (pipx install volatility3)"; continue; }
+  warn "first run downloads Windows symbols; this can take a while"
+  mkdir -p "$OUT/memory"
+  for p in windows.info windows.pstree windows.cmdline windows.netscan windows.malfind; do
+    vol -q -f "$f" "$p" > "$OUT/memory/$p.txt" 2>>"$LOG" && ok "memory/$p.txt" || warn "$p failed (see logs)"
+  done
+  note "- memory dump $b -> memory/"
+done < <(find "$EV" -type f \( -iname '*.raw' -o -iname '*.mem' -o -iname '*.vmem' -o -iname '*.dmp' -o -iname '*.lime' \) -size +50M -print0)
+
+# ---------- not processed ----------
+n=$(count -iname '*.pcap' -o -iname '*.pcapng')
+(( n > 0 )) && { found=1; step "Network"; warn "$n pcap(s): open in Wireshark"; note "- $n pcap(s), not processed"; }
+n=$(count -iname '*.log' -o -name 'auth.log*' -o -name 'syslog*' -o -iname '*.json')
+(( n > 0 )) && { found=1; step "Text logs"; warn "$n text/JSON log(s): grep, jq, less"; note "- $n text/JSON logs, not processed"; }
+(( found )) || { step "Nothing recognised"; warn "see the file list in SUMMARY.txt"; }
+
+{ echo; echo "Evidence files by type:"
+  find "$EV" -type f | sed -E 's/.*\.([^./]+)$/\1/;t;s/.*/(no extension)/' | sort | uniq -c | sort -rn; } >> "$SUM"
+
+step "Done"
+ok "case folder: $CASE"
+ok "summary:     $SUM"
+printf '    %slogs:        %s%s\n' "$D" "$OUT/logs" "$R"

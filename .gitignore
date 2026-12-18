@@ -1,0 +1,7 @@
+# Evidence and case output never belong in this repo
+*.zip
+*.evtx
+*.csv
+sherlocks/
+evidence/
+out/
