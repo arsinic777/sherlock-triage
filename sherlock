@@ -4,7 +4,7 @@
 #   sherlock <file.zip> [password]
 #
 # 1. Extracts the zip into $SHERLOCK_HOME/<name>/evidence and makes it read-only.
-# 2. Hashes every evidence file (SHA-256).
+# 2. Hashes every evidence file (SHA-256) once, and re-verifies on every run.
 # 3. Detects which Windows artifacts are present and runs the matching tool.
 # 4. Checks each tool really wrote output, and writes out/SUMMARY.txt.
 # shellcheck disable=SC2016  # '$MFT', '$J' etc. are literal NTFS file names, not variables
@@ -48,11 +48,12 @@ fail() {  # fail <step> <message>: print a warning and record the failure
 }
 # produced <path> <message>: tick only if the tool really wrote something.
 # A .csv needs a header plus at least one row; any other file must be non-empty;
-# a folder must hold at least one non-empty .csv or .txt. Otherwise it's a failure.
+# a folder must hold a non-empty .csv or .txt that isn't a console log. Otherwise it's a failure.
 produced() {
   local p="$1" ok_=0
   if [[ -d "$p" ]]; then
-    [[ -n "$(find "$p" -type f \( -name '*.csv' -o -name '*.txt' \) -size +0 -print -quit)" ]] && ok_=1
+    # a tool's own console log is not a result
+    [[ -n "$(find "$p" -type f \( -name '*.csv' -o -name '*.txt' \) ! -name '*_ConsoleLog.txt' -size +0 -print -quit)" ]] && ok_=1
   elif [[ "$p" == *.csv ]]; then
     [[ -f "$p" && $(head -n2 "$p" | wc -l) -ge 2 ]] && ok_=1
   else
@@ -68,7 +69,7 @@ Linux Sherlock Kit $VERSION
 Usage: sherlock <file.zip> [password]     (default password: hacktheblue)
 
 Creates   \$SHERLOCK_HOME/<name>/evidence   read-only copy of the evidence
-          \$SHERLOCK_HOME/<name>/out        tool output, SHA-256 hashes, SUMMARY.txt
+          \$SHERLOCK_HOME/<name>/out        tool output, hash check, SUMMARY.txt
 
 Handles   Windows event logs (.evtx)       Hayabusa + EvtxECmd
           E01 / VHDX disk images           Hayabusa reads the event logs inside
@@ -154,15 +155,30 @@ else
   done
   (( SKIPPED_LINKS )) && warn "7z skipped symlinks that point outside the case (safety feature)"
   chmod -R a-w "$EV"
+  # baseline: hash every evidence file once, right after extraction
+  (cd "$EV" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > "$CASE/evidence.sha256"
+  chmod a-w "$CASE/evidence.sha256"
   echo "$ZIP_SHA" > "$DONE_MARK"
   ok "extracted to $EV (read-only)"
 fi
 rm -rf "$OUT"; mkdir -p "$OUT/logs"; : > "$LOG"   # fresh results every run; evidence/ is untouched
 
-(cd "$EV" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > "$OUT/evidence.sha256"
-ok "evidence.sha256        SHA-256 of every evidence file"
+# every run re-checks the evidence against the baseline taken at extraction
+if [[ ! -f "$CASE/evidence.sha256" ]]; then   # case extracted by an older version
+  (cd "$EV" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > "$CASE/evidence.sha256"
+  warn "no hash baseline for this case yet; created one now"
+fi
+cp "$CASE/evidence.sha256" "$OUT/evidence.sha256"
+if (cd "$EV" && sha256sum -c --quiet "$CASE/evidence.sha256" >>"$LOG" 2>&1) \
+   && [[ "$(find "$EV" -type f -printf . | wc -c)" -eq "$(wc -l < "$CASE/evidence.sha256")" ]]; then   # no files added
+  ok "evidence.sha256        evidence matches its SHA-256 baseline from extraction"
+  INTEGRITY="verified unchanged since extraction"
+else
+  fail "integrity" "EVIDENCE CHANGED since extraction (see out/logs/run.log)"
+  INTEGRITY="CHANGED since extraction, do not trust results"
+fi
 { echo "Sherlock: $NAME"; echo "Zip:      $(basename "$ZIP")"; echo "SHA-256:  $ZIP_SHA"
-  echo "Evidence: $EV (read-only; per-file hashes in evidence.sha256)"
+  echo "Evidence: $EV (read-only; $INTEGRITY)"
   echo "Triaged:  $(date -u '+%F %T') UTC (all tool timestamps are UTC)"; echo; echo "What was found and what ran:"; } > "$SUM"
 found=0
 

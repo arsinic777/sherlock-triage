@@ -17,7 +17,7 @@ $ sherlock Example.zip
 
 ==> Evidence
     ✔ extracted to ~/sherlocks/Example/evidence (read-only)
-    ✔ evidence.sha256        SHA-256 of every evidence file
+    ✔ evidence.sha256        evidence matches its SHA-256 baseline from extraction
 
 ==> Windows event logs (3 .evtx)
     ✔ 1_eid_metrics.txt      Event ID counts; rare IDs are leads
@@ -63,8 +63,8 @@ All timestamps in the output are UTC.
 
 ## Design notes
 
-- **Evidence is protected, and its integrity is recorded.** The zip is extracted once into `evidence/`, write permission is removed, and the SHA-256 of the zip and of every evidence file is recorded. Each run starts with a fresh `out/` folder, and nothing ever writes to `evidence/` again.
-- **A tick means real output.** A tool can exit 0 and write nothing. A step only gets a ✔ when its output exists and, for CSVs, has at least one data row. Anything else is shown as `!`, listed in `SUMMARY.txt`, and makes the command exit 1. A clean result, such as no high-severity detections, counts as a success.
+- **Evidence is protected, and its integrity is checked.** The zip is extracted once into `evidence/` and write permission is removed. The SHA-256 of the zip and of every evidence file is recorded right after extraction, and every later run re-checks the evidence against that baseline and fails loudly if anything changed or was added. Each run starts with a fresh `out/` folder; nothing ever writes to `evidence/`.
+- **A tick means real output.** A tool can exit 0 and write nothing. A step only gets a ✔ when its output exists and, for CSVs, has at least one data row (a tool's own console log doesn't count). Anything else is shown as `!`, listed in `SUMMARY.txt`, and makes the command exit 1. A clean result, such as no high-severity detections, counts as a success.
 - **Evidence is detected by content where it matters.** A file named `SYSTEM` is only sent to RECmd if it starts with the `regf` hive signature.
 - **Archives are handled defensively.** Inner `.zip` / `.7z` / `.rar` files are unpacked into new folders, so existing evidence is never overwritten, and the common malware-sample password `infected` is tried too. Symlinks that point outside the case are refused by 7-Zip and reported, not followed.
 - **Tool quirks are handled in one place.** Hayabusa runs from its own folder (it finds its rules relative to where it runs) and only matches lowercase `.evtx` by default, so the wrapper fixes both. Volatility prints its errors to stdout, so failed plugin output is moved to `logs/` instead of looking like a result.
@@ -72,7 +72,7 @@ All timestamps in the output are UTC.
 
 ## Tested
 
-- **Automated:** `tests/run-tests.sh` builds test zips (real artifacts from the parsers' public test suites, plus edge cases) and runs 32 checks: every artifact type, re-runs, wrong passwords, inner-zip name collisions, outside-pointing symlinks, fake hives, uppercase `.EVTX`, Linux logs, inner `.7z`, and junk memory images.
+- **Automated:** `tests/run-tests.sh` builds test zips (real artifacts from the parsers' public test suites, plus edge cases) and runs 36 checks: every artifact type, re-runs, evidence tampering, wrong passwords, inner-zip name collisions, outside-pointing symlinks, fake hives, junk prefetch, uppercase `.EVTX`, Linux logs, inner `.7z`, and junk memory images.
 - **Real data:** a real HTB Sherlock's event logs, and a clean-log case with no high-severity detections.
 - **Clean install** on a fresh Ubuntu 24.04 container, run twice to check that re-installing is safe.
 - **Reviewed:** two independent code reviews before release. Every bug they confirmed was fixed; most have an automated test, and the rest (clean-log result, missing Volatility, overlapping runs) were checked by hand.
@@ -82,9 +82,10 @@ All timestamps in the output are UTC.
 - **Windows artifacts only.** Linux logs, pcaps and JSON are counted, not parsed, and only Windows memory plugins run.
 - **Not built for real casework.** Hashes are recorded, but there is no chain-of-custody record or write blocker. It's meant for practice labs.
 - **Detection is mostly by file name.** Renamed artifacts are missed, and any `.dmp` over 50 MB is treated as a memory image, including large crash dumps.
-- **Not yet tested on real data:** memory images, E01/VHDX images and `$LogFile`. They're wired up and fail cleanly, but haven't been run against real evidence.
+- **Not yet tested on real data:** memory images, E01/VHDX images and `$LogFile`. They're wired up, but haven't been run against real evidence (only a junk memory image is tested, and it fails cleanly).
+- **Registry hives are parsed without their transaction logs** (RECmd `--nl`), so a hive that wasn't cleanly saved may be missing its most recent changes.
 - **Not covered:** LNK files, jump lists, SRUM, browser history.
-- `install.sh` installs the latest release of each tool. Hayabusa's download is checked against GitHub's published SHA-256; the others come over HTTPS from their official sources without a separate checksum.
+- `install.sh` installs the latest release of each tool. Hayabusa's download is checked against the SHA-256 GitHub publishes for it (this catches a corrupted or altered download, not a compromised release); the rules update and the other tools come over HTTPS from their official sources without a separate checksum.
 
 ## Requirements
 
@@ -124,7 +125,7 @@ tests/run-tests.sh                # run the test suite
 ├── evidence/              read-only copy of the zip's contents
 └── out/
     ├── SUMMARY.txt        what was found, what ran, what failed, zip hash
-    ├── evidence.sha256    SHA-256 of every evidence file
+    ├── evidence.sha256    SHA-256 baseline of every evidence file, re-checked each run
     ├── 1_..5_*            event log results, in reading order
     ├── image_*_timeline.csv   disk-image results (E01 / VHDX)
     ├── ntfs/  prefetch/  registry/  memory/

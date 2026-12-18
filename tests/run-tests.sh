@@ -60,6 +60,13 @@ check "missing tools: failure, not a stale tick"  grep -q '5_all_events.csv: no 
 check "missing tools: exit code 1"        test $rc -eq 1
 check "failure listed in SUMMARY.txt"     grep -q 'No output from' "$O/SUMMARY.txt"
 
+check "SUMMARY says evidence verified"    grep -q 'verified unchanged since extraction' "$O/SUMMARY.txt"
+chmod u+w "$SHERLOCK_HOME/Full/evidence/C/Windows/Prefetch/CMD.EXE-D269B812.pf"
+echo tampered >> "$SHERLOCK_HOME/Full/evidence/C/Windows/Prefetch/CMD.EXE-D269B812.pf"
+out=$(run "$FIX/Full.zip"); rc=$?
+check "tampered evidence: detected"       grep -q 'EVIDENCE CHANGED' <<<"$out"
+check "tampered evidence: exit code 1"    test $rc -eq 1
+
 echo; echo "3. Extraction safety"
 cp "$FIX/Full.zip" "$FIX/WrongPw.zip"
 out=$(run "$FIX/WrongPw.zip" nope); rc=$?
@@ -92,6 +99,9 @@ mkdir -p "$FIX/linux/var/log"; for f in secure messages wtmp; do echo x > "$FIX/
 check "Linux logs (secure, messages, wtmp) counted"  bash -c "'$SHERLOCK' '$FIX/Linux.zip' | grep -q '3 Linux/text/JSON'"
 mkdir -p "$FIX/seven"; (cd "$d/Windows/System32/winevt/Logs" && 7z a -pinfected "$FIX/seven/inner.7z" mimikatz.evtx >/dev/null); mkzip "$FIX/Seven.zip" "$FIX/seven"
 check "inner .7z unpacked and its logs parsed"  bash -c "'$SHERLOCK' '$FIX/Seven.zip' | grep -q 'Windows event logs'"
+mkdir -p "$FIX/junkpf"; head -c 4096 /dev/urandom > "$FIX/junkpf/JUNK.EXE-12345678.pf"; mkzip "$FIX/JunkPf.zip" "$FIX/junkpf"
+out=$(run "$FIX/JunkPf.zip")
+check "junk prefetch: console log alone is not a tick"  grep -q 'prefetch/: no output' <<<"$out"
 mkdir -p "$FIX/mem"; head -c 60M /dev/urandom > "$FIX/mem/memory.raw"; mkzip "$FIX/Mem.zip" "$FIX/mem"
 out=$(run "$FIX/Mem.zip"); rc=$?
 check "junk memory image: failures reported, not ticked"  grep -q 'windows.info: failed' <<<"$out"
