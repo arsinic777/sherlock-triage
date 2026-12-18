@@ -5,3 +5,12 @@
 sherlocks/
 evidence/
 out/
+*.raw
+*.mem
+*.vmem
+*.dmp
+*.[Ee]01
+*.vhdx
+*.7z
+*.pf
+SUMMARY.txt

@@ -37,14 +37,16 @@ Sherlocks come as password-protected zips full of Windows artifacts, and every o
 | `$MFT`, `$J`, `$LogFile` | [MFTECmd](https://github.com/EricZimmerman/MFTECmd) | CSV |
 | Prefetch (`.pf`) | [PECmd](https://github.com/EricZimmerman/PECmd) | CSV |
 | Registry hives | [RECmd](https://github.com/EricZimmerman/RECmd) + Kroll batch file | CSV |
-| Windows memory dumps (`.raw`, `.mem`, `.vmem`, `.dmp`) | [Volatility 3](https://github.com/volatilityfoundation/volatility3) | info, pstree, cmdline, netscan, malfind |
-| pcaps, text logs | not processed | listed in the summary |
+| Windows memory dumps over 50 MB (`.raw`, `.mem`, `.vmem`, `.dmp`) | [Volatility 3](https://github.com/volatilityfoundation/volatility3) | info, pstree, cmdline, netscan, malfind |
+| pcaps, text logs | not processed | counted in the summary |
 
 Evidence is extracted read-only so it can't be changed by accident, and every run writes a `SUMMARY.txt` listing what was found and where the output went.
 
 Every step checks that its tool really wrote output before it prints a ✔. Anything that failed shows a `!`, is counted at the end, and makes the command exit non-zero.
 
 ## Tested
+
+Tested by hand (there's no automated test suite yet):
 
 - **Real Sherlock:** event logs from a retired HTB Sherlock.
 - **Real Windows artifacts** from the tools' own test suites: `.evtx` attack samples, `$MFT`, a USN journal, Windows 10 prefetch, and SAM / SYSTEM / NTUSER.DAT hives.
