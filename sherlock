@@ -1,33 +1,36 @@
 #!/usr/bin/env bash
-# sherlock-triage: drop in an HTB Sherlock zip, get a triaged case folder back.
+# Linux Sherlock Kit: drop in an HTB Sherlock zip, get a triaged case folder back.
 #
 #   sherlock <file.zip> [password]
 #
-# Unzips into $SHERLOCK_HOME/<name>/evidence (read-only), detects what kind of
-# evidence it holds, runs the matching tools into out/, and writes SUMMARY.txt.
+# 1. Extracts the zip into $SHERLOCK_HOME/<name>/evidence and makes it read-only.
+# 2. Hashes every evidence file (SHA-256).
+# 3. Detects which Windows artifacts are present and runs the matching tool.
+# 4. Checks each tool really wrote output, and writes out/SUMMARY.txt.
+# shellcheck disable=SC2016  # '$MFT', '$J' etc. are literal NTFS file names, not variables
 set -uo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 TOOLS=$(realpath -m "${SHERLOCK_TOOLS:-$HOME/tools}")      # where install.sh put the tools
 CASES=$(realpath -m "${SHERLOCK_HOME:-$HOME/sherlocks}")   # where cases are created
 DOTNET="${DOTNET_ROOT:-$HOME/.dotnet}/dotnet"
 EZ="$TOOLS/ez"
 HB_DIR="$TOOLS/hayabusa"
-INNER_PASSWORDS=(infected)   # tried on inner zips after the main password
+INNER_PASSWORDS=(infected)   # tried on inner archives after the main password
+MEM_MIN_SIZE=+50M            # smaller .dmp files are usually crash minidumps, not RAM images
 
-# ---------- look ----------
+# ---------- output helpers ----------
 if [[ -t 1 ]]; then
   B=$'\e[1m'; D=$'\e[2m'; R=$'\e[0m'; RED=$'\e[31m'; GRN=$'\e[32m'; YEL=$'\e[33m'; CYN=$'\e[36m'
 else B=; D=; R=; RED=; GRN=; YEL=; CYN=; fi
 banner() {
   printf '%s' "$CYN$B"
   cat <<'EOF'
-   _____ __              __           __      ______     _
-  / ___// /_  ___  _____/ /___  _____/ /__   /_  __/____(_)___ _____ ____
-  \__ \/ __ \/ _ \/ ___/ / __ \/ ___/ //_/    / / / ___/ / __ `/ __ `/ _ \
- ___/ / / / /  __/ /  / / /_/ / /__/ ,<      / / / /  / / /_/ / /_/ /  __/
-/____/_/ /_/\___/_/  /_/\____/\___/_/|_|    /_/ /_/  /_/\__,_/\__, /\___/
-                                                             /____/
+    __    _                     _____ __              __           __      __ __ _ __
+   / /   (_)___  __  ___  __   / ___// /_  ___  _____/ /___  _____/ /__   / //_/(_) /_
+  / /   / / __ \/ / / / |/_/   \__ \/ __ \/ _ \/ ___/ / __ \/ ___/ //_/  / ,<  / / __/
+ / /___/ / / / / /_/ />  <    ___/ / / / /  __/ /  / / /_/ / /__/ ,<    / /| |/ / /_
+/_____/_/_/ /_/\__,_/_/|_|   /____/_/ /_/\___/_/  /_/\____/\___/_/|_|  /_/ |_/_/\__/
 EOF
   printf '%s' "$R"
 }
@@ -36,34 +39,44 @@ ok()   { printf '    %s✔%s %s\n' "$GRN" "$R" "$*"; }
 warn() { printf '    %s!%s %s\n' "$YEL" "$R" "$*"; }
 die()  { printf '%s✘ %s%s\n' "$RED" "$*" "$R" >&2; exit 1; }
 note() { printf '%s\n' "$*" >> "$SUM"; }
+safe() { printf '%s' "$1" | tr -d '\000-\037\177'; }   # file names come from untrusted zips
 strip_ansi() { sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g'; }
 
-# produced <path> <message>: a tick only if the tool really wrote something.
-# <path> is a file (must be non-empty) or a folder (must hold a .csv/.txt).
+FAILED_STEPS=()
+fail() {  # fail <step> <message>: print a warning and record the failure
+  warn "$2"; FAILED_STEPS+=("$1")
+}
+# produced <path> <message>: tick only if the tool really wrote something.
+# A .csv needs a header plus at least one row; any other file must be non-empty;
+# a folder must hold at least one non-empty .csv or .txt. Otherwise it's a failure.
 produced() {
-  if [[ -f "$1" && -s "$1" ]] || [[ -d "$1" && -n "$(find "$1" -type f \( -name '*.csv' -o -name '*.txt' \) -size +0 ! -name '*ConsoleLog*' -print -quit)" ]]; then
-    ok "$2"
+  local p="$1" ok_=0
+  if [[ -d "$p" ]]; then
+    [[ -n "$(find "$p" -type f \( -name '*.csv' -o -name '*.txt' \) -size +0 -print -quit)" ]] && ok_=1
+  elif [[ "$p" == *.csv ]]; then
+    [[ -f "$p" && $(head -n2 "$p" | wc -l) -ge 2 ]] && ok_=1
   else
-    warn "${2%% *}: no output (see out/logs/run.log)"; FAILED=$((FAILED+1))
+    [[ -s "$p" ]] && ok_=1
   fi
+  if (( ok_ )); then ok "$2"; else fail "${2%% *}" "${2%% *}: no output (see out/logs/)"; fi
 }
 
 usage() {
   cat <<EOF
-sherlock-triage $VERSION
+Linux Sherlock Kit $VERSION
 
 Usage: sherlock <file.zip> [password]     (default password: hacktheblue)
 
 Creates   \$SHERLOCK_HOME/<name>/evidence   read-only copy of the evidence
-          \$SHERLOCK_HOME/<name>/out        tool output + SUMMARY.txt
+          \$SHERLOCK_HOME/<name>/out        tool output, SHA-256 hashes, SUMMARY.txt
 
-Handles   Windows event logs (.evtx)   Hayabusa + EvtxECmd
-          E01 / VHDX disk images       Hayabusa reads the logs inside
-          \$MFT, \$J, \$LogFile           MFTECmd
-          Prefetch (.pf)               PECmd
-          Registry hives               RECmd (Kroll batch)
-          Windows memory dumps         Volatility 3
-          pcaps / text logs            listed, not processed
+Handles   Windows event logs (.evtx)       Hayabusa + EvtxECmd
+          E01 / VHDX disk images           Hayabusa reads the event logs inside
+          \$MFT, \$J, \$LogFile               MFTECmd
+          Prefetch (.pf)                   PECmd
+          Registry hives                   RECmd (Kroll batch)
+          Windows memory images (>50 MB)   Volatility 3
+          pcaps / Linux text logs          counted, not processed
 
 Settings  SHERLOCK_HOME   (default ~/sherlocks)
           SHERLOCK_TOOLS  (default ~/tools, where install.sh puts things)
@@ -71,17 +84,34 @@ EOF
 }
 
 # ---------- tool runners ----------
-hayabusa() {  # Hayabusa expects to run from its own folder (rules/ and config/)
-  local bin; bin=$(ls "$HB_DIR"/hayabusa-*-lin-x64-* 2>/dev/null | sort -V | tail -n1)
+hayabusa() {  # Hayabusa looks for rules/ and config/ in the folder it runs from
+  local bin rc
+  bin=$(find "$HB_DIR" -maxdepth 1 -name "hayabusa-*-lin-x64-*" 2>/dev/null | sort -V | tail -n1)
   [[ -x "$bin" ]] || { echo "hayabusa not found in $HB_DIR" >>"$LOG"; return 1; }
-  (cd "$HB_DIR" && "$bin" "$@")
+  # --target-file-ext: Hayabusa only matches lowercase .evtx by default
+  (cd "$HB_DIR" && "$bin" "$@" --target-file-ext EVTX); rc=$?
+  mv "$HB_DIR"/logs/errorlog-*.log "$OUT/logs/" 2>/dev/null   # keep its error logs with the case
+  return $rc
 }
 ez() {        # ez <Tool> args...  runs an Eric Zimmerman tool through .NET
   local dll; dll=$(find "$EZ/$1" -name "$1.dll" 2>/dev/null | head -n1); shift
   [[ -n "$dll" && -x "$DOTNET" ]] || { echo "EZ tool or .NET runtime missing" >>"$LOG"; return 1; }
   DOTNET_ROOT="$(dirname "$DOTNET")" "$DOTNET" "$dll" "$@"
 }
-count() { find "$EV" -type f \( "$@" \) | wc -l; }
+count() { find "$EV" -type f \( "$@" \) -printf . | wc -c; }   # counts files, even with newlines in names
+
+# unpack <archive> <dest> <password>: 0 = ok; 1 = failed.
+# 7z refuses symlinks that point outside the destination and exits 2 for them;
+# that is a safety feature, not a failure, so only other errors count.
+unpack() {
+  local out errs
+  out=$(7z x -p"$3" "$1" -o"$2" -y 2>&1) && return 0
+  errs=$(grep -E 'ERROR|Wrong password' <<<"$out")
+  if [[ -n "$errs" ]] && ! grep -qv 'Dangerous link path' <<<"$errs"; then
+    SKIPPED_LINKS=1; return 0          # the only "errors" were refused symlinks
+  fi
+  UNPACK_ERR=$(head -n1 <<<"${errs:-$out}"); return 1
+}
 
 # ---------- args ----------
 [[ "${1:-}" =~ ^(-h|--help)$ || -z "${1:-}" ]] && { usage; exit 0; }
@@ -89,50 +119,74 @@ ZIP="$1"; PASS="${2:-hacktheblue}"
 [[ -f "$ZIP" ]] || die "no such file: $ZIP"
 command -v 7z >/dev/null || die "7z missing: sudo apt install p7zip-full"
 ZIP=$(realpath "$ZIP"); NAME=$(basename "$ZIP"); NAME="${NAME%.*}"
+[[ -n "$NAME" && "$NAME" != .* && "$NAME" != *$'\n'* ]] || die "rename the zip: '$(safe "$NAME")' is not a usable case name"
 CASE="$CASES/$NAME"; EV="$CASE/evidence"; OUT="$CASE/out"; DONE_MARK="$CASE/.extracted"
-LOG="$OUT/logs/run.log"; SUM="$OUT/SUMMARY.txt"; FAILED=0
+LOG="$OUT/logs/run.log"; SUM="$OUT/SUMMARY.txt"; SKIPPED_LINKS=0
+
+mkdir -p "$CASES"
+exec 9>"$CASES/.$NAME.lock"
+flock -n 9 || die "another sherlock run is already working on $(safe "$NAME")"
 
 banner
-printf '%s  v%s  ·  case: %s%s%s\n' "$D" "$VERSION" "$R$B" "$NAME" "$R"
+printf '%s  v%s  ·  case: %s%s%s\n' "$D" "$VERSION" "$R$B" "$(safe "$NAME")" "$R"
 
 # ---------- extract ----------
 step "Evidence"
+ZIP_SHA=$(sha256sum "$ZIP" | cut -d' ' -f1)
 if [[ -f "$DONE_MARK" ]]; then
+  [[ "$(cat "$DONE_MARK")" == "$ZIP_SHA" ]] \
+    || die "$CASE holds a different zip with the same name; move that folder away or rename this zip"
   ok "already extracted, reusing $EV"
 else
   if [[ -d "$EV" ]]; then warn "found an unfinished extraction, redoing it"; chmod -R u+w "$EV"; rm -rf "$EV"; fi
   mkdir -p "$EV"
-  7z x -p"$PASS" "$ZIP" -o"$EV" -y >/dev/null 2>&1 || { rm -rf "$EV"; rmdir "$CASE" 2>/dev/null; die "extract failed (wrong password?)"; }
-  while IFS= read -r -d '' z; do
-    dest="${z%.*}"; done_inner=0
+  unpack "$ZIP" "$EV" "$PASS" || { rm -rf "$EV"; rmdir "$CASE" 2>/dev/null; die "extract failed: $(safe "${UNPACK_ERR:-unknown error}")"; }
+  # one level of archives inside the zip, each into a NEW folder so nothing existing is touched
+  mapfile -d '' inner < <(find "$EV" -type f \( -iname '*.zip' -o -iname '*.7z' -o -iname '*.rar' \) -print0)
+  for z in "${inner[@]}"; do
+    dest="${z}_files"; while [[ -e "$dest" ]]; do dest+="_"; done
+    done_inner=0
     for p in "$PASS" "${INNER_PASSWORDS[@]}"; do
-      rm -rf "$dest"
-      if 7z x -p"$p" "$z" -o"$dest" -y >/dev/null 2>&1; then
-        ok "unpacked inner $(basename "$z") (password: $p)"; done_inner=1; break
-      fi
+      if unpack "$z" "$dest" "$p"; then ok "unpacked inner $(safe "$(basename "$z")") (password: $p)"; done_inner=1; break; fi
+      rm -rf "$dest"   # only ever the folder this loop just created
     done
-    (( done_inner )) || { rm -rf "$dest"; warn "inner $(basename "$z") not unpacked (unknown password); left as is"; }
-  done < <(find "$EV" -iname '*.zip' -print0)
+    (( done_inner )) || warn "inner $(safe "$(basename "$z")") not unpacked (unknown password); left as is"
+  done
+  (( SKIPPED_LINKS )) && warn "7z skipped symlinks that point outside the case (safety feature)"
   chmod -R a-w "$EV"
-  touch "$DONE_MARK"
+  echo "$ZIP_SHA" > "$DONE_MARK"
   ok "extracted to $EV (read-only)"
 fi
-mkdir -p "$OUT/logs"; : > "$LOG"
-{ echo "Sherlock: $NAME"; echo "Evidence: $EV (read-only)"; echo "Triaged:  $(date -u '+%F %T') UTC"; echo; echo "What was found and what ran:"; } > "$SUM"
+rm -rf "$OUT"; mkdir -p "$OUT/logs"; : > "$LOG"   # fresh results every run; evidence/ is untouched
+
+(cd "$EV" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > "$OUT/evidence.sha256"
+ok "evidence.sha256        SHA-256 of every evidence file"
+{ echo "Sherlock: $NAME"; echo "Zip:      $(basename "$ZIP")"; echo "SHA-256:  $ZIP_SHA"
+  echo "Evidence: $EV (read-only; per-file hashes in evidence.sha256)"
+  echo "Triaged:  $(date -u '+%F %T') UTC (all tool timestamps are UTC)"; echo; echo "What was found and what ran:"; } > "$SUM"
 found=0
 
 # ---------- Windows event logs ----------
 n=$(count -iname '*.evtx')
 if (( n > 0 )); then
   found=1; step "Windows event logs ($n .evtx)"
-  hayabusa eid-metrics -q -d "$EV" 2>>"$LOG" | strip_ansi > "$OUT/1_eid_metrics.txt"
-  produced "$OUT/1_eid_metrics.txt" "1_eid_metrics.txt      Event ID counts; rare IDs are leads"
-  hayabusa logon-summary -q -d "$EV" 2>>"$LOG" | strip_ansi > "$OUT/2_logon_summary.txt"
-  produced "$OUT/2_logon_summary.txt" "2_logon_summary.txt    logons per user, success and failure"
-  hayabusa dfir-timeline -w -U -q -C -m high -d "$EV" -o "$OUT/3_hayabusa_HIGH.csv" >>"$LOG" 2>&1
-  produced "$OUT/3_hayabusa_HIGH.csv" "3_hayabusa_HIGH.csv    high + critical Sigma hits; start here"
+  for job in "1_eid_metrics.txt|eid-metrics|Event ID counts; rare IDs are leads" \
+             "2_logon_summary.txt|logon-summary|logons per user, success and failure"; do
+    IFS='|' read -r file cmd desc <<<"$job"
+    if hayabusa "$cmd" -q -d "$EV" 2>>"$LOG" | strip_ansi > "$OUT/$file"; then
+      produced "$OUT/$file" "$(printf '%-22s %s' "$file" "$desc")"
+    else  # Hayabusa prints its errors to stdout; keep them out of the results
+      mv "$OUT/$file" "$OUT/logs/${file%.txt}.error.txt"; fail "$file" "$file: Hayabusa failed (see out/logs/)"
+    fi
+  done
+  if hayabusa dfir-timeline -w -U -q -C -m high -d "$EV" -o "$OUT/3_hayabusa_HIGH.csv" >>"$LOG" 2>&1 \
+     && [[ -f "$OUT/3_hayabusa_HIGH.csv" && ! -s "$OUT/3_hayabusa_HIGH.csv" ]]; then
+    ok "3_hayabusa_HIGH.csv    no high or critical detections (a valid result)"
+  else
+    produced "$OUT/3_hayabusa_HIGH.csv" "3_hayabusa_HIGH.csv    high + critical detections; start here"
+  fi
   hayabusa dfir-timeline -w -U -q -C -d "$EV" -o "$OUT/4_hayabusa_all.csv" >>"$LOG" 2>&1
-  produced "$OUT/4_hayabusa_all.csv" "4_hayabusa_all.csv     every Sigma hit"
+  produced "$OUT/4_hayabusa_all.csv" "4_hayabusa_all.csv     every detection, all levels"
   ez EvtxECmd -d "$EV" --csv "$OUT/logs" --csvf 5_all_events.csv >>"$LOG" 2>&1 && mv "$OUT/logs/5_all_events.csv" "$OUT/" 2>/dev/null
   produced "$OUT/5_all_events.csv" "5_all_events.csv       every event, parsed (EvtxECmd)"
   note "- $n event logs -> 1_eid_metrics, 2_logon_summary, 3_hayabusa_HIGH, 4_hayabusa_all, 5_all_events"
@@ -146,16 +200,25 @@ for kind in e01 vhdx; do
     hayabusa dfir-timeline -w -U -q -C --"$kind" -d "$EV" -o "$OUT/image_${kind}_timeline.csv" >>"$LOG" 2>&1
     produced "$OUT/image_${kind}_timeline.csv" "image_${kind}_timeline.csv   event logs read straight from the image"
     warn "other files inside the image need it mounted (ewfmount / guestmount)"
-    note "- $n $kind image(s) -> image_${kind}_timeline.csv"
+    note "- $n $kind image(s) -> image_${kind}_timeline.csv (event logs only)"
   fi
 done
 
 # ---------- NTFS: $MFT, $J (incl. KAPE's $UsnJrnl%3A$J), $LogFile ----------
+mapfile -d '' mfts < <(find "$EV" -type f -name '$MFT' -print0)
 while IFS= read -r -d '' f; do
-  found=1; b=$(basename "$f"); c="${b//[\$%:]/}"; [[ "$c" == UsnJrnl3AJ ]] && c=J
+  found=1; b=$(basename "$f")
+  case "$b" in
+    '$MFT')     c=MFT ;;
+    '$LogFile') c=LogFile ;;
+    *)          c=J ;;        # $J, or KAPE's $UsnJrnl%3A$J
+  esac
   dest="$OUT/ntfs/$c.csv"; i=2; while [[ -e "$dest" ]]; do dest="$OUT/ntfs/${c}_$i.csv"; i=$((i+1)); done
-  step "NTFS: $b"
-  ez MFTECmd -f "$f" --csv "$OUT/ntfs" --csvf "$(basename "$dest")" >>"$LOG" 2>&1
+  args=(-f "$f")
+  # with exactly one $MFT, give it to the $J parse so USN records get full paths
+  [[ "$c" == J && ${#mfts[@]} -eq 1 ]] && args+=(-m "${mfts[0]}")
+  step "NTFS: $(safe "$b")"
+  ez MFTECmd "${args[@]}" --csv "$OUT/ntfs" --csvf "$(basename "$dest")" >>"$LOG" 2>&1
   produced "$dest" "ntfs/$(basename "$dest")"
   note "- $b -> ntfs/$(basename "$dest")"
 done < <(find "$EV" -type f \( -name '$MFT' -o -name '$J' -o -name '$UsnJrnl*$J' -o -name '$LogFile' \) -print0)
@@ -169,7 +232,7 @@ if (( n > 0 )); then
   note "- $n prefetch files -> prefetch/"
 fi
 
-# ---------- registry (real hives only: first 4 bytes are "regf") ----------
+# ---------- registry (real hives only: the file must start with "regf") ----------
 n=0
 while IFS= read -r -d '' f; do
   [[ "$(head -c4 "$f" 2>/dev/null)" == regf ]] && n=$((n+1))
@@ -177,6 +240,7 @@ done < <(find "$EV" -type f \( -iname SYSTEM -o -iname SOFTWARE -o -iname SAM -o
 if (( n > 0 )); then
   found=1; step "Registry ($n hives)"
   rb=$(find "$EZ/RECmd" -name Kroll_Batch.reb 2>/dev/null | head -n1)
+  # --nl: parse hives even without their transaction logs (common in Sherlock zips)
   ez RECmd -d "$EV" --bn "$rb" --nl --csv "$OUT/registry" >>"$LOG" 2>&1
   produced "$OUT/registry" "registry/   run keys, services, UserAssist, shellbags..."
   note "- $n registry hives -> registry/"
@@ -184,37 +248,41 @@ fi
 
 # ---------- Windows memory ----------
 while IFS= read -r -d '' f; do
-  found=1; b=$(basename "$f"); step "Memory dump: $b"
-  command -v vol >/dev/null || { warn "Volatility 3 missing (pipx install volatility3)"; continue; }
+  found=1; b=$(safe "$(basename "$f")"); step "Memory image: $b"
+  if ! command -v vol >/dev/null; then
+    fail "memory" "Volatility 3 missing (pipx install volatility3)"; note "- memory image $b: NOT processed (Volatility missing)"; continue
+  fi
   warn "first run downloads Windows symbols; this can take a while"
   mkdir -p "$OUT/memory"
   for p in windows.info windows.pstree windows.cmdline windows.netscan windows.malfind; do
     if vol -q -f "$f" "$p" > "$OUT/memory/$p.txt" 2>>"$LOG"; then
       produced "$OUT/memory/$p.txt" "memory/$p.txt"
     else  # Volatility prints its errors to stdout; keep them out of the results
-      mv "$OUT/memory/$p.txt" "$OUT/logs/vol_$p.error.txt"
-      warn "$p: failed (see out/logs/vol_$p.error.txt)"; FAILED=$((FAILED+1))
+      mv "$OUT/memory/$p.txt" "$OUT/logs/vol_$p.error.txt"; fail "$p" "$p: failed (see out/logs/vol_$p.error.txt)"
     fi
   done
-  note "- memory dump $b -> memory/"
-done < <(find "$EV" -type f \( -iname '*.raw' -o -iname '*.mem' -o -iname '*.vmem' -o -iname '*.dmp' \) -size +50M -print0)
+  note "- memory image $b -> memory/"
+done < <(find "$EV" -type f \( -iname '*.raw' -o -iname '*.mem' -o -iname '*.vmem' -o -iname '*.dmp' \) -size "$MEM_MIN_SIZE" -print0)
 
-# ---------- not processed ----------
+# ---------- counted, not processed ----------
 n=$(count -iname '*.pcap' -o -iname '*.pcapng')
 (( n > 0 )) && { found=1; step "Network"; warn "$n pcap(s): open in Wireshark"; note "- $n pcap(s), not processed"; }
-n=$(find "$EV" -type f \( -iname '*.log' -o -name 'auth.log*' -o -name 'syslog*' -o -iname '*.json' \) ! -iname '*.LOG[12]' ! -ipath '*/config/*' | wc -l)
-(( n > 0 )) && { found=1; step "Text logs"; warn "$n text/JSON log(s): grep, jq, less"; note "- $n text/JSON logs, not processed"; }
+n=$(find "$EV" -type f \( -iname '*.log' -o -iname '*.log.[0-9]*' -o -name 'auth.log*' -o -name 'syslog*' \
+      -o -name 'secure*' -o -name 'messages*' -o -name '[wb]tmp*' -o -iname '*.json' \) \
+      ! -ipath '*/config/*' -printf . | wc -c)   # config/ holds registry .LOG files, not text logs
+(( n > 0 )) && { found=1; step "Text logs"; warn "$n Linux/text/JSON log(s): grep, jq, less, last -f"; note "- $n text/JSON logs, not processed"; }
 (( found )) || { step "Nothing recognised"; warn "see the file list in SUMMARY.txt"; }
 
-{ echo; echo "Evidence files by type:"
+{ if (( ${#FAILED_STEPS[@]} )); then echo; echo "No output from: ${FAILED_STEPS[*]} (see logs/)"; fi
+  echo; echo "Evidence files by type:"
   find "$EV" -type f | sed -E 's/.*\.([^./]+)$/\1/;t;s/.*/(no extension)/' | sort | uniq -c | sort -rn; } >> "$SUM"
 
 # keep tool console logs out of the result folders
 find "$OUT" -name '*_ConsoleLog.txt' -not -path "$OUT/logs/*" -exec mv -t "$OUT/logs/" {} + 2>/dev/null
 
 step "Done"
-(( FAILED )) && warn "$FAILED step(s) produced no output; check out/logs/run.log"
+(( ${#FAILED_STEPS[@]} )) && warn "${#FAILED_STEPS[@]} step(s) produced no output: ${FAILED_STEPS[*]}"
 ok "case folder: $CASE"
 ok "summary:     $SUM"
 printf '    %slogs:        %s%s\n' "$D" "$OUT/logs" "$R"
-exit $(( FAILED > 0 ))
+exit $(( ${#FAILED_STEPS[@]} > 0 ))

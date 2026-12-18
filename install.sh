@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Installs everything sherlock-triage uses, into your home folder.
-# Only the apt line needs sudo; everything else is per-user.
+# Installs everything Linux Sherlock Kit uses. Tools go in your home folder;
+# only the apt line needs sudo.
 set -euo pipefail
 
 TOOLS="${SHERLOCK_TOOLS:-$HOME/tools}"
@@ -18,24 +18,33 @@ sudo apt-get update -qq
 sudo apt-get install -y -qq p7zip-full curl unzip pipx libicu-dev >/dev/null
 
 say "Hayabusa (latest Linux release)"
-URL=$(curl -sL https://api.github.com/repos/Yamato-Security/hayabusa/releases/latest \
-  | python3 -c 'import json,re,sys; print(next(a["browser_download_url"] for a in json.load(sys.stdin)["assets"] if re.search(r"lin-x64-gnu\.zip$", a["name"])))')
+# Ask GitHub for the latest release: download URL + the SHA-256 GitHub publishes for it
+read -r URL DIGEST < <(curl -fsSL https://api.github.com/repos/Yamato-Security/hayabusa/releases/latest \
+  | python3 -c 'import json,re,sys
+a=next(a for a in json.load(sys.stdin)["assets"] if re.search(r"lin-x64-gnu\.zip$", a["name"]))
+print(a["browser_download_url"], (a.get("digest") or "none").replace("sha256:",""))')
 echo "    $URL"
-curl -sL "$URL" -o "$TMP/hayabusa.zip"
+curl -fsSL "$URL" -o "$TMP/hayabusa.zip"
+if [ "$DIGEST" != none ]; then
+  echo "$DIGEST  $TMP/hayabusa.zip" | sha256sum -c --quiet - || { echo "    SHA-256 mismatch, stopping"; exit 1; }
+  echo "    SHA-256 verified"
+else
+  echo "    (GitHub published no checksum for this release; not verified)"
+fi
 rm -f "$TOOLS"/hayabusa/hayabusa-*-lin-x64-*   # drop older versions
 unzip -oq "$TMP/hayabusa.zip" -d "$TOOLS/hayabusa"
-HB=$(ls "$TOOLS"/hayabusa/hayabusa-*-lin-x64-gnu | sort -V | tail -n1)
+HB=$(find "$TOOLS/hayabusa" -maxdepth 1 -name "hayabusa-*-lin-x64-gnu" | sort -V | tail -n1)
 chmod +x "$HB"
 (cd "$TOOLS/hayabusa" && "$HB" update-rules -q >/dev/null) && echo "    rules updated"
 
 say ".NET 10 runtime (for Eric Zimmerman's tools)"
-curl -sL https://dot.net/v1/dotnet-install.sh -o "$TMP/dotnet-install.sh"
+curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$TMP/dotnet-install.sh"
 bash "$TMP/dotnet-install.sh" --channel 10.0 --runtime dotnet >/dev/null
 "$HOME/.dotnet/dotnet" --list-runtimes
 
 say "Eric Zimmerman's tools"
 for t in EvtxECmd MFTECmd PECmd RECmd; do
-  curl -sL "$EZ_URL/$t.zip" -o "$TMP/$t.zip"
+  curl -fsSL "$EZ_URL/$t.zip" -o "$TMP/$t.zip"
   unzip -oq "$TMP/$t.zip" -d "$TOOLS/ez/$t"
   echo "    $t"
 done
